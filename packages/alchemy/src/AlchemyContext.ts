@@ -1,10 +1,8 @@
-import * as Config from "effect/Config";
 import * as EffectContext from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
-import path from "pathe";
+import * as Path from "effect/Path";
 
 export class AlchemyContext extends EffectContext.Service<
   AlchemyContext,
@@ -32,20 +30,12 @@ export class AlchemyContext extends EffectContext.Service<
   }
 >()("alchemy/Context") {}
 
-/** Use the configured runtime directory, falling back to ALCHEMY_DIR or .alchemy. */
-export const dotAlchemyDirectory = Effect.serviceOption(AlchemyContext).pipe(
-  Effect.flatMap((context) =>
-    Option.isSome(context)
-      ? Effect.succeed(context.value.dotAlchemy)
-      : Config.String("ALCHEMY_DIR").pipe(Config.withDefault(".alchemy"), Effect.orDie),
-  ),
-);
-
 export const AlchemyContextLive = Layer.effect(
   AlchemyContext,
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
-    const dir = path.resolve(yield* dotAlchemyDirectory);
+    const path = yield* Path.Path;
+    const dir = path.join(process.cwd(), ".alchemy");
     yield* fs.makeDirectory(dir, { recursive: true });
     return {
       dotAlchemy: dir,
