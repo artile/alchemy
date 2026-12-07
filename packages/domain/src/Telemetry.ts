@@ -159,20 +159,26 @@ const metricCache = new WeakMap<object, Map<string, CachedMetric>>();
 
 /**
  * Wrap `effect` in an internal Domain span without capturing a JS stack trace.
- * Uses `Effect.withSpan` in data-first form so Effect's `addSpanStackTrace`
- * receives the options object and skips `new Error()` allocation.
+ * Short-circuits when no custom `Tracer` is installed (default `nativeTracer`)
+ * to avoid `NativeSpan` Map allocations and `makeFiberContextCache` misses on
+ * untraced paths (such as Story tests), and uses data-first `Effect.withSpan`
+ * so `captureStackTrace: false` is honored when a tracer is installed.
  *
  * @internal
  */
 export const withSpan =
   (name: string, options?: Tracer.SpanOptions) =>
   <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
-    Effect.withSpan(
-      effect,
-      name,
-      options === undefined
-        ? { captureStackTrace: false }
-        : { ...options, captureStackTrace: false },
+    Effect.withFiber((fiber) =>
+      Context.getOrUndefined(fiber.context, Tracer.Tracer) === undefined
+        ? effect
+        : Effect.withSpan(
+            effect,
+            name,
+            options === undefined
+              ? { captureStackTrace: false }
+              : { ...options, captureStackTrace: false },
+          ),
     );
 
 /** @internal */

@@ -72,7 +72,7 @@ const recordOps = (
   Object.fromEntries(
     Object.entries(impl).map(([op, call]) => [
       op,
-      Effect.fn(function* (args: unknown) {
+      Effect.fnUntraced(function* (args: unknown) {
         const recorder = yield* CallRecorder;
         return yield* recorder ? recorder.record(system, op, args, call(args)) : call(args);
       }),

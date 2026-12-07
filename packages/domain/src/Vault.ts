@@ -184,13 +184,13 @@ export const vaultOver = (text: {
   const invalid = (subject: string) => () =>
     VaultError.make({ subject, reason: "the value does not match its schema" });
   return {
-    seal: Effect.fn(function* (sealed, subject, value) {
+    seal: Effect.fnUntraced(function* (sealed, subject, value) {
       const plain = yield* Schema.encodeUnknownEffect(vaultCodecOf(sealed.value))(value).pipe(
         Effect.mapError(invalid(subject)),
       );
       return { subject, box: yield* text.seal(subject, plain) };
     }),
-    open: Effect.fn(function* (sealed, value) {
+    open: Effect.fnUntraced(function* (sealed, value) {
       const plain = value.box.startsWith(PLAIN)
         ? Option.some(value.box.slice(PLAIN.length))
         : yield* text.open(value.subject, value.box);
@@ -202,7 +202,7 @@ export const vaultOver = (text: {
       );
     }),
     shred: text.shred,
-    settle: Effect.fn(function* (sealed) {
+    settle: Effect.fnUntraced(function* (sealed) {
       if (!sealed.box.startsWith(PLAIN)) return sealed;
       return {
         subject: sealed.subject,

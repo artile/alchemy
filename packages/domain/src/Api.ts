@@ -892,14 +892,20 @@ const handlersOf = (
       const caughtUp = internals.caughtUp.get(name);
       const check = (mode: Read.Mode, key: unknown) => (state: unknown) =>
         validate ? validate({ mode, key }, state) : Effect.void;
-      const effect =
-        (rpc: Rpc.Any, handle: (payload: ReadPayload) => Effect.Effect<unknown, unknown>) =>
-        (payload: ReadPayload) =>
-          declaredOnly(rpc).effect(handle(payload));
-      const stream =
-        (rpc: Rpc.Any, handle: (payload: ReadPayload) => Stream.Stream<unknown, unknown>) =>
-        (payload: ReadPayload) =>
-          declaredOnly(rpc).stream(handle(payload));
+      const effect = (
+        rpc: Rpc.Any,
+        handle: (payload: ReadPayload) => Effect.Effect<unknown, unknown>,
+      ) => {
+        const declared = declaredOnly(rpc);
+        return (payload: ReadPayload) => declared.effect(handle(payload));
+      };
+      const stream = (
+        rpc: Rpc.Any,
+        handle: (payload: ReadPayload) => Stream.Stream<unknown, unknown>,
+      ) => {
+        const declared = declaredOnly(rpc);
+        return (payload: ReadPayload) => declared.stream(handle(payload));
+      };
 
       if (entry.kind === "Stream") {
         const host = internals.streamHosts.get(name)!;
@@ -1123,8 +1129,11 @@ const liveReads = (
     string,
     {
       readonly rpc: Rpc.AnyWithProps;
+      readonly decodePayload: (
+        value: unknown,
+      ) => Effect.Effect<unknown, Schema.SchemaError, unknown>;
       readonly mode: "watch" | "events";
-      readonly store?: ViewStore | StreamStore;
+      readonly store: ViewStore | StreamStore | undefined;
     }
   >();
   for (const entry of entries) {
@@ -1132,96 +1141,103 @@ const liveReads = (
     const name = nameOf(entry);
     const store = entry.kind === "View" ? internals.views.get(name) : internals.streams.get(name);
     const rpcs = readRpcs(entry);
-    reads.set(`${name}.watch`, { rpc: rpcs.watch as Rpc.AnyWithProps, mode: "watch", store });
-    reads.set(`${name}.events`, { rpc: rpcs.events as Rpc.AnyWithProps, mode: "events", store });
+    const watchRpc = rpcs.watch as Rpc.AnyWithProps;
+    const eventsRpc = rpcs.events as Rpc.AnyWithProps;
+    reads.set(`${name}.watch`, {
+      rpc: watchRpc,
+      decodePayload: Schema.decodeUnknownEffect(Schema.toCodecJson(watchRpc.payloadSchema)),
+      mode: "watch",
+      store,
+    });
+    reads.set(`${name}.events`, {
+      rpc: eventsRpc,
+      decodePayload: Schema.decodeUnknownEffect(Schema.toCodecJson(eventsRpc.payloadSchema)),
+      mode: "events",
+      store,
+    });
   }
-  return Effect.gen(function* () {
-    const request = yield* HttpServerRequest;
-    const live = liveRequestOf(request);
-    const read = live && reads.get(live.tag);
-    if (!live || !read) return HttpServerResponse.text("Unknown live read", { status: 400 });
-    if (!read.store?.connect) {
-      return HttpServerResponse.text("This platform streams live reads as responses", {
-        status: 501,
-      });
-    }
-    const payload = yield* Schema.decodeUnknownEffect(Schema.toCodecJson(read.rpc.payloadSchema))(
-      live.payload,
-    ).pipe(Effect.option);
-    if (Option.isNone(payload))
-      return HttpServerResponse.text("Invalid live read", { status: 400 });
-    const { key, where, after } = payload.value as ReadPayload;
-    yield* Effect.annotateCurrentSpan({ "domain.read": live.tag, "domain.key": String(key) });
-    // Run the read's middleware, as the RPC server would, around capturing what it provides.
-    let authorized: Effect.Effect<RequestContext.Json, unknown> = RequestContext.capture;
-    for (const service of read.rpc.middlewares) {
-      const run = Context.getUnsafe(middleware, service) as unknown as (
-        effect: Effect.Effect<RequestContext.Json, unknown>,
-        options: unknown,
-      ) => Effect.Effect<RequestContext.Json, unknown>;
-      authorized = run(authorized, {
-        rpc: read.rpc,
-        client: new Rpc.ServerClient(0),
-        requestId: RpcMessage.RequestId(live.id),
-        headers: request.headers,
-        payload: payload.value,
-      });
-    }
-    const connectedAt = yield* Clock.currentTimeMillis;
-    const subscription: Subscription = {
-      requestId: live.id,
-      mode: read.mode,
-      where: where as Subscription["where"],
-      context: {},
-      cursor: read.mode === "watch" ? (live.cursor ?? -1) : startOf(live.cursor ?? after),
-    };
-    // Where the middleware set its verdict's expiry (`Domain.setExpiry`), read once they all ran.
-    const expiry: RequestContext.Expiry = { at: undefined };
-    const judged = yield* authorized.pipe(
-      Effect.provideService(RequestContext.CurrentExpiry, expiry),
-      Effect.map((context): Subscription => ({
-        ...subscription,
-        context,
-        // At least a second: a verdict already out can't make a client reconnect in a loop.
-        ...(expiry.at === undefined
-          ? {}
-          : { validUntil: Math.max(expiry.at, connectedAt + MIN_VERDICT_MILLIS) }),
-      })),
-      // A refusal, or a defect (already logged and redacted by the middleware), ends the read.
-      Effect.catchCause((cause) =>
-        Watch.refuse(
-          read.rpc,
-          Option.match(Cause.findErrorOption(cause), {
-            onSome: (error) => Exit.fail(error),
-            onNone: () => Exit.die(internalError()),
-          }),
-        ).pipe(
-          Effect.orDie,
-          Effect.map((refused): Subscription => ({ ...subscription, refused })),
-        ),
-      ),
-    );
-    return yield* read.store.connect(String(key), judged);
-  }).pipe(
-    // A live read continues the trace of the client that opened it, like an RPC call.
-    (effect) =>
-      Effect.flatMap(HttpServerRequest, (request) => {
-        const live = liveRequestOf(request);
-        return Effect.withSpan(effect, `Domain.read ${live?.tag ?? "unknown"}`, {
-          kind: "server",
-          captureStackTrace: false,
-          ...(live?.traceId && live.spanId
-            ? {
-                parent: Tracer.externalSpan({
-                  traceId: live.traceId,
-                  spanId: live.spanId,
-                  sampled: live.sampled ?? true,
-                }),
-              }
-            : {}),
+  const handleLive = (request: HttpServerRequest, live: ReturnType<typeof liveRequestOf>) =>
+    Effect.gen(function* () {
+      const read = live && reads.get(live.tag);
+      if (!live || !read) return HttpServerResponse.text("Unknown live read", { status: 400 });
+      if (!read.store?.connect) {
+        return HttpServerResponse.text("This platform streams live reads as responses", {
+          status: 501,
         });
-      }),
-  );
+      }
+      const payload = yield* read.decodePayload(live.payload).pipe(Effect.option);
+      if (Option.isNone(payload))
+        return HttpServerResponse.text("Invalid live read", { status: 400 });
+      const { key, where, after } = payload.value as ReadPayload;
+      yield* Effect.annotateCurrentSpan({ "domain.read": live.tag, "domain.key": String(key) });
+      // Run the read's middleware, as the RPC server would, around capturing what it provides.
+      let authorized: Effect.Effect<RequestContext.Json, unknown> = RequestContext.capture;
+      for (const service of read.rpc.middlewares) {
+        const run = Context.getUnsafe(middleware, service) as unknown as (
+          effect: Effect.Effect<RequestContext.Json, unknown>,
+          options: unknown,
+        ) => Effect.Effect<RequestContext.Json, unknown>;
+        authorized = run(authorized, {
+          rpc: read.rpc,
+          client: new Rpc.ServerClient(0),
+          requestId: RpcMessage.RequestId(live.id),
+          headers: request.headers,
+          payload: payload.value,
+        });
+      }
+      const connectedAt = yield* Clock.currentTimeMillis;
+      const subscription: Subscription = {
+        requestId: live.id,
+        mode: read.mode,
+        where: where as Subscription["where"],
+        context: {},
+        cursor: read.mode === "watch" ? (live.cursor ?? -1) : startOf(live.cursor ?? after),
+      };
+      // Where the middleware set its verdict's expiry (`Domain.setExpiry`), read once they all ran.
+      const expiry: RequestContext.Expiry = { at: undefined };
+      const judged = yield* authorized.pipe(
+        Effect.provideService(RequestContext.CurrentExpiry, expiry),
+        Effect.map((context): Subscription => ({
+          ...subscription,
+          context,
+          // At least a second: a verdict already out can't make a client reconnect in a loop.
+          ...(expiry.at === undefined
+            ? {}
+            : { validUntil: Math.max(expiry.at, connectedAt + MIN_VERDICT_MILLIS) }),
+        })),
+        // A refusal, or a defect (already logged and redacted by the middleware), ends the read.
+        Effect.catchCause((cause) =>
+          Watch.refuse(
+            read.rpc,
+            Option.match(Cause.findErrorOption(cause), {
+              onSome: (error) => Exit.fail(error),
+              onNone: () => Exit.die(internalError()),
+            }),
+          ).pipe(
+            Effect.orDie,
+            Effect.map((refused): Subscription => ({ ...subscription, refused })),
+          ),
+        ),
+      );
+      return yield* read.store.connect(String(key), judged);
+    });
+  // A live read continues the trace of the client that opened it, like an RPC call.
+  return Effect.flatMap(HttpServerRequest, (request) => {
+    const live = liveRequestOf(request);
+    return Effect.withSpan(handleLive(request, live), `Domain.read ${live?.tag ?? "unknown"}`, {
+      kind: "server",
+      captureStackTrace: false,
+      ...(live?.traceId && live.spanId
+        ? {
+            parent: Tracer.externalSpan({
+              traceId: live.traceId,
+              spanId: live.spanId,
+              sampled: live.sampled ?? true,
+            }),
+          }
+        : {}),
+    });
+  });
 };
 
 // ---------------------------------------------------------------- client
@@ -1406,8 +1422,10 @@ const build = (
       RpcSerialization.layerNdjson,
       Layer.succeedContext(middleware),
     );
-    // One server per request: Workers forbid sharing I/O objects across requests.
-    const rpc = RpcServer.toHttpEffect(group).pipe(Effect.flatten, Effect.provide(layer));
+    // Build the handler/middleware/serialization Context once per `serve` (pure values, no
+    // cross-request I/O or finalizers); keep one `RpcServer` per request for Workers safety.
+    const serverContext = yield* layer.pipe(Layer.build, Effect.scoped);
+    const rpc = RpcServer.toHttpEffect(group).pipe(Effect.flatten, Effect.provide(serverContext));
     const live = liveReads(entries, yield* Model.internalsOf(model), middleware);
     const fetch = Effect.gen(function* () {
       const request = yield* HttpServerRequest;

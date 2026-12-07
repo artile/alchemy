@@ -3046,10 +3046,13 @@ const policyObject = Effect.fn(function* (kit: PolicyKit, aging: Aging, net: Bac
                   // One mark per source: the last seq it delivered, as a source delivers in order.
                   const mark = `seen:${delivery.source}`;
                   const last = yield* state.storage.get<unknown>(mark);
-                  if (typeof last === "number" && delivery.seq <= last) continue;
-                  // Marked before marks were one per source.
-                  const id = `${delivery.source}:${delivery.seq}`;
-                  if ((yield* state.storage.get<unknown>(`seen:${id}`)) === true) continue;
+                  if (typeof last === "number") {
+                    if (delivery.seq <= last) continue;
+                  } else {
+                    // Marked before marks were one per source.
+                    const id = `${delivery.source}:${delivery.seq}`;
+                    if ((yield* state.storage.get<unknown>(`seen:${id}`)) === true) continue;
+                  }
                   yield* state.storage.put(mark, delivery.seq);
                   yield* aging.stamp("deliveries", mark);
                   fresh.push(delivery);

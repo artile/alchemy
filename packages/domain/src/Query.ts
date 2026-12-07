@@ -526,9 +526,12 @@ export const host = (
     run: (input, { after, take, atLeast }) =>
       Effect.gen(function* () {
         const receipts = receiptsOf(atLeast);
+        const waitsFor = def.waitsFor;
         // Every receipt, through every projection: each command's events name its own keys.
-        for (const receipt of receipts) {
-          for (const read of def.waitsFor ?? []) {
+        if (receipts.length > 0 && waitsFor !== undefined && waitsFor.length > 0) {
+          if (receipts.length === 1 && waitsFor.length === 1) {
+            const receipt = receipts[0]!;
+            const read = waitsFor[0]!;
             yield* caughtUpOf(read)(receipt).pipe(
               Telemetry.withSpan(`Domain.caughtUp ${nameOfWaitable(read)}`, {
                 attributes: {
@@ -537,6 +540,23 @@ export const host = (
                 },
               }),
             );
+          } else {
+            const waits: Array<Effect.Effect<void, unknown>> = [];
+            for (const receipt of receipts) {
+              for (const read of waitsFor) {
+                waits.push(
+                  caughtUpOf(read)(receipt).pipe(
+                    Telemetry.withSpan(`Domain.caughtUp ${nameOfWaitable(read)}`, {
+                      attributes: {
+                        "domain.stream": receipt.stream,
+                        "domain.version": receipt.version,
+                      },
+                    }),
+                  ),
+                );
+              }
+            }
+            yield* Effect.all(waits, { concurrency: "unbounded", discard: true });
           }
         }
         if (!def.paged) return yield* implementation.handle(input, undefined);
