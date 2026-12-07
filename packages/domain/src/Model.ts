@@ -1566,13 +1566,16 @@ const aggregateClient = (
         const result = yield* Effect.gen(function* () {
           const { id, meta } = yield* metaFor(target, command, options, false);
           const unsealed = yield* kernel.encodeCommand(aggregate, command);
+          const hasSealed = kernel.commandMayContainSealed(aggregate, command._tag);
           // A caller that names the id gets its input checked. Fingerprint
           // before sealing (a fresh IV per send), counting sealed values by subject.
           const fingerprint =
             options?.commandId !== undefined
-              ? yield* sha256Object(Vault.withoutSealed(unsealed) as object)
+              ? yield* sha256Object(
+                  (hasSealed ? Vault.withoutSealed(unsealed) : unsealed) as object,
+                )
               : undefined;
-          const encoded = yield* settle(unsealed);
+          const encoded = hasSealed ? yield* settle(unsealed) : unsealed;
           const result = yield* store.send(
             id,
             encoded,
@@ -1609,10 +1612,14 @@ const aggregateClient = (
         // arms the name again even after its command ran.
         const { id, meta } = yield* metaFor(target, command, undefined, true);
         const name = options.commandId ?? meta.commandId;
+        const unsealed = yield* kernel.encodeCommand(aggregate, command);
+        const encoded = kernel.commandMayContainSealed(aggregate, command._tag)
+          ? yield* settle(unsealed)
+          : unsealed;
         const at = yield* store.schedule(
           id,
           name,
-          yield* settle(yield* kernel.encodeCommand(aggregate, command)),
+          encoded,
           meta,
           options.at !== undefined
             ? { at: DateTime.toEpochMillis(options.at) }
@@ -1782,7 +1789,10 @@ const decisionClient = (
           "domain.correlation_id": correlationId,
         });
         const trace = yield* Telemetry.currentTrace;
-        const encoded = yield* settle(yield* kernel.encodeDecisionCommand(decision, command));
+        const unsealed = yield* kernel.encodeDecisionCommand(decision, command);
+        const encoded = kernel.decisionMayContainSealed(decision)
+          ? yield* settle(unsealed)
+          : unsealed;
         const result = yield* store.send(encoded, {
           commandId,
           context,
@@ -2206,10 +2216,13 @@ const commandEvents = (
     if (last <= 0) return [];
     for (let window = 8; ; window *= 4) {
       const from = Math.max(0, last - window);
-      const events = yield* store.tail(id, from).pipe(
-        Stream.takeUntil((stored) => stored.envelope.seq >= last),
-        Stream.runCollect,
-      );
+      const events = store.eventsRange
+        ? yield* store.eventsRange(id, from, last)
+        : yield* store.tail(id, from).pipe(
+            Stream.takeUntil((stored) => stored.envelope.seq >= last),
+            Stream.runCollect,
+          );
+      if (events.length === 0) return [];
       const commandId = events[events.length - 1]?.envelope.commandId;
       let start = events.length - 1;
       while (start > 0 && events[start - 1]!.envelope.commandId === commandId) start--;

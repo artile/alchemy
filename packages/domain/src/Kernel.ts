@@ -85,7 +85,7 @@ import * as RequestContext from "./RequestContext.ts";
 import type * as Rewrite from "./Rewrite.ts";
 import type * as DomainStream from "./Stream.ts";
 import * as Telemetry from "./Telemetry.ts";
-import { findPlain, Unsealed } from "./Vault.ts";
+import { findPlain, mayContainSealed, Unsealed } from "./Vault.ts";
 import type * as View from "./View.ts";
 
 /**
@@ -316,6 +316,10 @@ export interface Kernel {
     aggregate: Aggregate.Any,
     command: { readonly _tag: string },
   ) => Effect.Effect<Json>;
+  /** Whether an aggregate command's encoded JSON could contain any Vault.Sealed value. */
+  readonly commandMayContainSealed: (aggregate: Aggregate.Any, tag: string) => boolean;
+  /** Whether a decision command's encoded JSON could contain any Vault.Sealed value. */
+  readonly decisionMayContainSealed: (decision: Decision.Any) => boolean;
   readonly decodeRejection: (aggregate: Aggregate.Any, json: Json) => unknown;
   readonly decodeReceipt: (
     aggregate: Aggregate.Any,
@@ -394,7 +398,12 @@ interface AggregateCodecs {
   readonly initial: Json;
   readonly commands: Map<
     string,
-    { readonly cls: Command.Any; readonly codec: JsonCodec; readonly reply?: JsonCodec }
+    {
+      readonly cls: Command.Any;
+      readonly codec: JsonCodec;
+      readonly reply?: JsonCodec;
+      readonly mayContainSealed: boolean;
+    }
   >;
   readonly rejections: Map<string, JsonCodec>;
   readonly events: Set<string>;
@@ -404,6 +413,7 @@ interface DecisionCodecs {
   readonly command: JsonCodec;
   readonly reply?: JsonCodec;
   readonly rejections: Map<string, JsonCodec>;
+  readonly mayContainSealed: boolean;
 }
 
 type SourceEntry =
@@ -460,7 +470,10 @@ const consumes = (view: View.Any, tag: string, source: string) => {
 interface Blueprint {
   readonly definitions: Definitions;
   readonly problems: ReadonlyArray<DefinitionError>;
-  readonly eventCodecs: ReadonlyMap<string, { readonly cls: Event.Any; readonly codec: JsonCodec }>;
+  readonly eventCodecs: ReadonlyMap<
+    string,
+    { readonly cls: Event.Any; readonly codec: JsonCodec; readonly mayContainSealed: boolean }
+  >;
   readonly aggregateCodecs: ReadonlyMap<string, AggregateCodecs>;
   readonly aggregateByName: ReadonlyMap<string, Aggregate.Any>;
   readonly rewriteByName: ReadonlyMap<
@@ -526,7 +539,10 @@ const compileBlueprint = (definitions: Definitions): Blueprint => {
     return encoded.value;
   };
   // ---------------------------------------------------------------- events
-  const eventCodecs = new Map<string, { readonly cls: Event.Any; readonly codec: JsonCodec }>();
+  const eventCodecs = new Map<
+    string,
+    { readonly cls: Event.Any; readonly codec: JsonCodec; readonly mayContainSealed: boolean }
+  >();
   const registerEvent = (cls: Event.Any) => {
     const existing = eventCodecs.get(cls.tag);
     if (existing && existing.cls !== cls) {
@@ -534,7 +550,11 @@ const compileBlueprint = (definitions: Definitions): Blueprint => {
     }
     if (!existing) {
       requireJson(cls, `Event ${cls.tag}`);
-      eventCodecs.set(cls.tag, { cls, codec: jsonCodec(cls) });
+      eventCodecs.set(cls.tag, {
+        cls,
+        codec: jsonCodec(cls),
+        mayContainSealed: mayContainSealed(cls.ast),
+      });
     }
   };
   for (const aggregate of definitions.aggregates) {
@@ -553,7 +573,10 @@ const compileBlueprint = (definitions: Definitions): Blueprint => {
     const def = aggregate.definition;
     const state = jsonCodec(def.state);
     requireJson(def.state, `${aggregate.aggregateName}.state`);
-    const commands = new Map<string, { cls: Command.Any; codec: JsonCodec; reply?: JsonCodec }>();
+    const commands = new Map<
+      string,
+      { cls: Command.Any; codec: JsonCodec; reply?: JsonCodec; mayContainSealed: boolean }
+    >();
     const rejections = new Map<string, JsonCodec>();
     for (const command of def.commands) {
       requireCommandJson(command);
@@ -561,6 +584,7 @@ const compileBlueprint = (definitions: Definitions): Blueprint => {
         cls: command,
         codec: jsonCodec(command),
         reply: command.reply ? jsonCodec(command.reply) : undefined,
+        mayContainSealed: mayContainSealed(command.ast),
       });
       for (const rejection of command.rejects) {
         const tag = rejectionTag(rejection);
@@ -653,6 +677,7 @@ const compileBlueprint = (definitions: Definitions): Blueprint => {
       command: jsonCodec(command),
       reply: command.reply ? jsonCodec(command.reply) : undefined,
       rejections,
+      mayContainSealed: mayContainSealed(command.ast),
     });
   }
 
@@ -1023,6 +1048,7 @@ const instantiate = (blueprint: Blueprint, telemetry: Telemetry.Resolved): Kerne
         return Effect.die(new DefinitionError({ reason: new UnknownEvent({ event: event._tag }) }));
       }
       const encoded = entry.codec.encode(event);
+      if (!entry.mayContainSealed) return Effect.succeed(encoded);
       // A value made with `plain` is sealed when a command carries it in; one
       // that reaches an event any other way is never stored.
       const plain = findPlain(encoded);
@@ -2894,6 +2920,10 @@ const instantiate = (blueprint: Blueprint, telemetry: Telemetry.Resolved): Kerne
       })),
     decodeEvent,
     encodeEvent,
+    commandMayContainSealed: (aggregate, tag) =>
+      codecsOf(aggregate).commands.get(tag)?.mayContainSealed ?? true,
+    decisionMayContainSealed: (decision) =>
+      decisionCodecs.get(decision.decisionName)?.mayContainSealed ?? true,
     encodeCommand: (aggregate, command) => {
       const entry = codecsOf(aggregate).commands.get(command._tag);
       return entry

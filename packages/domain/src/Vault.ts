@@ -3,6 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import type * as SchemaAST from "effect/SchemaAST";
 import { VaultError } from "./VaultError.ts";
 
 export { VaultError } from "./VaultError.ts";
@@ -75,11 +76,106 @@ export { VaultError } from "./VaultError.ts";
  *
  * @primitive
  */
+const SEALED_AST = Symbol.for("alchemy/Domain/Vault/Sealed");
+
+const sealedAstCache = new WeakMap<SchemaAST.AST, boolean>();
+
+/**
+ * Whether values encoded by `ast` could contain a {@link SealedJson} object
+ * anywhere in their JSON tree. Conservative: returns `true` for explicit
+ * {@link make} schemas, structs with both `subject` and `box` fields, open
+ * records/maps, `Unknown`/`Any`/`ObjectKeyword`, and unencoded declarations.
+ * When `false`, runtime tree walks (`withoutSealed`, `settle`, `findPlain`)
+ * can be skipped in O(1).
+ *
+ * @internal
+ */
+export const mayContainSealed = (ast: SchemaAST.AST, seen?: Set<SchemaAST.AST>): boolean => {
+  const topLevel = seen === undefined;
+  if (topLevel) {
+    const cached = sealedAstCache.get(ast);
+    if (cached !== undefined) return cached;
+  }
+  const active = seen ?? new Set<SchemaAST.AST>();
+  const check = (node: SchemaAST.AST): boolean => mayContainSealed(node, active);
+  let result: boolean;
+  if ((ast.annotations as Record<PropertyKey, unknown> | undefined)?.[SEALED_AST] === true) {
+    result = true;
+  } else if (ast.encoding !== undefined && ast.encoding.length > 0) {
+    result = check(ast.encoding[ast.encoding.length - 1]!.to);
+  } else {
+    switch (ast._tag) {
+      case "Unknown":
+      case "Any":
+      case "ObjectKeyword":
+      case "Declaration":
+        result = true;
+        break;
+      case "Objects": {
+        if (ast.indexSignatures.length > 0 || ast.propertySignatures.length === 0) {
+          result = true;
+          break;
+        }
+        let hasSubject = false;
+        let hasBox = false;
+        let nested = false;
+        for (let i = 0; i < ast.propertySignatures.length; i++) {
+          const prop = ast.propertySignatures[i]!;
+          if (prop.name === "subject") hasSubject = true;
+          else if (prop.name === "box") hasBox = true;
+          if (!nested && check(prop.type)) nested = true;
+        }
+        result = (hasSubject && hasBox) || nested;
+        break;
+      }
+      case "Arrays": {
+        result = false;
+        for (let i = 0; i < ast.elements.length; i++) {
+          if (check(ast.elements[i]!)) {
+            result = true;
+            break;
+          }
+        }
+        if (!result) {
+          for (let i = 0; i < ast.rest.length; i++) {
+            if (check(ast.rest[i]!)) {
+              result = true;
+              break;
+            }
+          }
+        }
+        break;
+      }
+      case "Union": {
+        result = false;
+        for (let i = 0; i < ast.types.length; i++) {
+          if (check(ast.types[i]!)) {
+            result = true;
+            break;
+          }
+        }
+        break;
+      }
+      case "Suspend": {
+        if (active.has(ast)) return false;
+        active.add(ast);
+        result = check(ast.thunk());
+        break;
+      }
+      default:
+        result = false;
+        break;
+    }
+  }
+  if (topLevel) sealedAstCache.set(ast, result);
+  return result;
+};
+
 export const make = <S extends Schema.Top>(value: S): SealedSchema<S> => {
   const json = Schema.toCodecJson(value as Schema.Top) as unknown as Schema.Codec<unknown, unknown>;
   // oxlint-disable-next-line effecttsgo/schema-sync -- `plain` builds a value in a client, where nothing is an Effect
   const encode = Schema.encodeUnknownSync(json);
-  return Object.assign(SealedJson.annotate({}), {
+  return Object.assign(SealedJson.annotate({ [SEALED_AST]: true }), {
     value,
     plain: (subject: string, plain: S["Type"]) => ({
       subject,
