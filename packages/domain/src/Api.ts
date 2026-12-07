@@ -24,7 +24,7 @@ import type * as RpcMiddleware from "effect/rpc/RpcMiddleware";
 import * as RpcSerialization from "effect/rpc/RpcSerialization";
 import * as RpcServer from "effect/rpc/RpcServer";
 import * as Schema from "effect/Schema";
-import type * as Scope from "effect/Scope";
+import * as Scope from "effect/Scope";
 import * as Socket from "effect/socket/Socket";
 import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
@@ -725,11 +725,30 @@ interface Wait {
  * names a write anyone may have made, and how long its wait took would tell
  * the caller when that write reached a key it may not read (#2906).
  */
+const isWorkerd = (): boolean =>
+  (typeof navigator !== "undefined" && navigator.userAgent === "Cloudflare-Workers") ||
+  "WebSocketPair" in globalThis;
+
+const collectUpstreamAggregates = (
+  view: View.Any,
+  out = new Set<string>(),
+  seen = new Set<string>(),
+): ReadonlySet<string> => {
+  if (seen.has(view.viewName)) return out;
+  seen.add(view.viewName);
+  for (const source of view.definition.from as ReadonlyArray<View.Source>) {
+    if (source.kind === "Aggregate") out.add(source.aggregateName);
+    else collectUpstreamAggregates(source, out, seen);
+  }
+  return out;
+};
+
 const judgedRead = Effect.fn(function* <A>(
   read: Effect.Effect<A, unknown>,
   judge: (value: A) => Effect.Effect<void, unknown>,
   versionOf: (value: A) => number,
   wait: Wait | undefined,
+  satisfied?: (value: A) => boolean,
 ) {
   const current = yield* read;
   if (wait === undefined) {
@@ -738,6 +757,7 @@ const judgedRead = Effect.fn(function* <A>(
   }
   const verdict = yield* Effect.exit(judge(current));
   if (Exit.isSuccess(verdict)) {
+    if (satisfied?.(current)) return current;
     yield* wait.all(WAIT_TIMEOUT);
     const waited = yield* read;
     if (versionOf(waited) !== versionOf(current)) yield* judge(waited);
@@ -978,22 +998,52 @@ const handlersOf = (
 
       if (entry.kind === "View") {
         const host = internals.viewHosts.get(name)!;
+        const viewStore = internals.views.get(name)!;
         const key = entry.definition.key;
         const refOf = (id: string) => Key.refOf(key, id);
         const visible = (state: unknown, where: unknown) =>
           state !== null && matches(where as Filter<unknown> | undefined, state) ? state : null;
+        const directOnly = (entry.definition.from as ReadonlyArray<View.Source>).every(
+          (source) => source.kind === "Aggregate",
+        );
+        const upstreamAggregates = collectUpstreamAggregates(entry);
+        const readSnapshot = (id: string) =>
+          Effect.map(viewStore.read(id), (snapshot) => ({
+            state:
+              snapshot.state === null
+                ? null
+                : internals.kernel.decodeViewState(entry, snapshot.state),
+            cursor: snapshot.seq,
+            position: snapshot.last ?? null,
+            checkpoints: snapshot.checkpoints,
+          }));
         // The key's state with its cursor, judged before and after the read waits for `atLeast`.
+        // When `current.checkpoints` already satisfies every direct-source receipt after `judge`
+        // succeeds, skip `wait.all` and the redundant second read (1 store RPC instead of 4-5).
         const judgedSnapshot = (
           id: string,
           mode: Read.Mode,
           atLeast: Query.AtLeastInput | undefined,
-        ) =>
-          judgedRead(
-            host.snapshot(refOf(id)),
+        ) => {
+          const receipts = Query.receiptsOf(atLeast);
+          return judgedRead(
+            readSnapshot(id),
             (snapshot) => check(mode, refOf(id))(snapshot.state),
             (snapshot) => snapshot.cursor,
             waitFor(caughtUp, atLeast, receiptKey, id),
+            receipts.length === 0
+              ? undefined
+              : (snapshot) =>
+                  receipts.every((receipt) => {
+                    const slash = receipt.stream.indexOf("/");
+                    const agg = slash < 0 ? receipt.stream : receipt.stream.slice(0, slash);
+                    if (!upstreamAggregates.has(agg)) return true;
+                    return (
+                      directOnly && (snapshot.checkpoints[receipt.stream] ?? 0) >= receipt.version
+                    );
+                  }),
           );
+        };
         handlers[`${name}.get`] = effect(rpcs.get, ({ key: id, atLeast, where }) =>
           (Query.receiptsOf(atLeast).length === 0
             ? host.get(refOf(id)).pipe(
@@ -1003,7 +1053,6 @@ const handlersOf = (
             : Effect.map(judgedSnapshot(id, "get", atLeast), (snapshot) => snapshot.state)
           ).pipe(Effect.map((state) => visible(state, where))),
         );
-        const viewStore = internals.views.get(name)!;
         // From the stored snapshots, so each state comes with the seq it is valid at.
         handlers[`${name}.watch`] = stream(rpcs.watch, ({ key: id, where }) =>
           viewStore.changes(id).pipe(
@@ -1423,9 +1472,23 @@ const build = (
       Layer.succeedContext(middleware),
     );
     // Build the handler/middleware/serialization Context once per `serve` (pure values, no
-    // cross-request I/O or finalizers); keep one `RpcServer` per request for Workers safety.
+    // cross-request I/O or finalizers). Outside Cloudflare Workers, also pre-build the
+    // `RpcServer.toHttpEffect` once to avoid per-request fiber/scope/WeakMap churn; on
+    // Workers, keep one `RpcServer` per request because workerd forbids sharing I/O across
+    // requests.
     const serverContext = yield* layer.pipe(Layer.build, Effect.scoped);
-    const rpc = RpcServer.toHttpEffect(group).pipe(Effect.flatten, Effect.provide(serverContext));
+    let rpc: Effect.Effect<HttpServerResponse.HttpServerResponse, unknown, unknown>;
+    if (isWorkerd()) {
+      rpc = RpcServer.toHttpEffect(group).pipe(Effect.flatten, Effect.provide(serverContext));
+    } else {
+      const scope = Option.getOrElse(yield* Effect.serviceOption(Scope.Scope), () =>
+        Scope.makeUnsafe(),
+      );
+      rpc = yield* RpcServer.toHttpEffect(group).pipe(
+        Effect.provide(serverContext),
+        Scope.provide(scope),
+      );
+    }
     const live = liveReads(entries, yield* Model.internalsOf(model), middleware);
     const fetch = Effect.gen(function* () {
       const request = yield* HttpServerRequest;
