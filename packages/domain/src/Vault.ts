@@ -161,22 +161,31 @@ export class Vault extends Context.Service<
   }
 >()("alchemy/Domain/Vault") {}
 
+const vaultCodecCache = new WeakMap<Schema.Top, Schema.Codec<unknown, string>>();
+
+const vaultCodecOf = (schema: Schema.Top): Schema.Codec<unknown, string> => {
+  let cached = vaultCodecCache.get(schema);
+  if (cached === undefined) {
+    cached = Schema.toCodecJson(schema).pipe(Schema.fromJsonString) as unknown as Schema.Codec<
+      unknown,
+      string
+    >;
+    vaultCodecCache.set(schema, cached);
+  }
+  return cached;
+};
+
 /** The schema-aware half of a Vault, over what encrypts and decrypts text. @internal */
 export const vaultOver = (text: {
   readonly seal: (subject: string, plain: string) => Effect.Effect<string, VaultError>;
   readonly open: (subject: string, box: string) => Effect.Effect<Option.Option<string>, VaultError>;
   readonly shred: (subject: string) => Effect.Effect<void, VaultError>;
 }): Vault["Service"] => {
-  const codecOf = (schema: Schema.Top) =>
-    Schema.toCodecJson(schema).pipe(Schema.fromJsonString) as unknown as Schema.Codec<
-      unknown,
-      string
-    >;
   const invalid = (subject: string) => () =>
     VaultError.make({ subject, reason: "the value does not match its schema" });
   return {
     seal: Effect.fn(function* (sealed, subject, value) {
-      const plain = yield* Schema.encodeUnknownEffect(codecOf(sealed.value))(value).pipe(
+      const plain = yield* Schema.encodeUnknownEffect(vaultCodecOf(sealed.value))(value).pipe(
         Effect.mapError(invalid(subject)),
       );
       return { subject, box: yield* text.seal(subject, plain) };
@@ -187,7 +196,7 @@ export const vaultOver = (text: {
         : yield* text.open(value.subject, value.box);
       if (Option.isNone(plain)) return Option.none();
       return Option.some(
-        yield* Schema.decodeEffect(codecOf(sealed.value))(plain.value).pipe(
+        yield* Schema.decodeEffect(vaultCodecOf(sealed.value))(plain.value).pipe(
           Effect.mapError(invalid(value.subject)),
         ),
       );
@@ -242,23 +251,58 @@ export const VaultTest: Layer.Layer<Vault> = Layer.sync(Vault, () => {
 });
 
 const isSealedJson = (value: object): value is SealedJson => {
-  const keys = Object.keys(value);
-  return (
-    keys.length === 2 &&
-    typeof (value as SealedJson).subject === "string" &&
-    typeof (value as SealedJson).box === "string"
-  );
+  if (
+    typeof (value as SealedJson).subject !== "string" ||
+    typeof (value as SealedJson).box !== "string"
+  ) {
+    return false;
+  }
+  let count = 0;
+  for (const key in value) {
+    if (Object.prototype.hasOwnProperty.call(value, key) && ++count > 2) return false;
+  }
+  return count === 2;
 };
 
 /** The first value in `json` still waiting to be sealed, if any. @internal */
 export const findPlain = (json: unknown): SealedJson | undefined => {
   if (typeof json !== "object" || json === null) return undefined;
+  if (Array.isArray(json)) {
+    for (let i = 0; i < json.length; i++) {
+      const found = findPlain(json[i]);
+      if (found !== undefined) return found;
+    }
+    return undefined;
+  }
   if (isSealedJson(json)) return isPlain(json) ? json : undefined;
-  for (const value of Array.isArray(json) ? json : Object.values(json)) {
-    const found = findPlain(value);
-    if (found) return found;
+  const record = json as Record<string, unknown>;
+  for (const key in record) {
+    if (!Object.prototype.hasOwnProperty.call(record, key)) continue;
+    const val = record[key];
+    if (typeof val === "object" && val !== null) {
+      const found = findPlain(val);
+      if (found !== undefined) return found;
+    }
   }
   return undefined;
+};
+
+const hasSealed = (json: unknown): boolean => {
+  if (typeof json !== "object" || json === null) return false;
+  if (Array.isArray(json)) {
+    for (let i = 0; i < json.length; i++) {
+      if (hasSealed(json[i])) return true;
+    }
+    return false;
+  }
+  if (isSealedJson(json)) return true;
+  const record = json as Record<string, unknown>;
+  for (const key in record) {
+    if (!Object.prototype.hasOwnProperty.call(record, key)) continue;
+    const val = record[key];
+    if (typeof val === "object" && val !== null && hasSealed(val)) return true;
+  }
+  return false;
 };
 
 /**
@@ -268,12 +312,21 @@ export const findPlain = (json: unknown): SealedJson | undefined => {
  * @internal
  */
 export const withoutSealed = (json: unknown): unknown => {
-  if (typeof json !== "object" || json === null) return json;
-  if (isSealedJson(json)) return { sealed: json.subject };
-  if (Array.isArray(json)) return json.map(withoutSealed);
-  return Object.fromEntries(
-    Object.entries(json).map(([key, value]) => [key, withoutSealed(value)]),
-  );
+  if (!hasSealed(json)) return json;
+  const strip = (value: unknown): unknown => {
+    if (typeof value !== "object" || value === null) return value;
+    if (Array.isArray(value)) return value.map(strip);
+    if (isSealedJson(value)) return { sealed: value.subject };
+    const out: Record<string, unknown> = {};
+    const record = value as Record<string, unknown>;
+    for (const key in record) {
+      if (Object.prototype.hasOwnProperty.call(record, key)) {
+        out[key] = strip(record[key]);
+      }
+    }
+    return out;
+  };
+  return strip(json);
 };
 
 /**

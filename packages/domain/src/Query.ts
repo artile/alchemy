@@ -530,7 +530,7 @@ export const host = (
         for (const receipt of receipts) {
           for (const read of def.waitsFor ?? []) {
             yield* caughtUpOf(read)(receipt).pipe(
-              Effect.withSpan(`Domain.caughtUp ${nameOfWaitable(read)}`, {
+              Telemetry.withSpan(`Domain.caughtUp ${nameOfWaitable(read)}`, {
                 attributes: {
                   "domain.stream": receipt.stream,
                   "domain.version": receipt.version,
@@ -570,7 +570,9 @@ export const host = (
             }),
           );
         }),
-        Effect.withSpan(`Domain.query ${name}`, { attributes: { "domain.query": name } }),
+        Telemetry.withSpan(`Domain.query ${name}`, {
+          attributes: { "domain.query": name },
+        }),
       ) as Effect.Effect<unknown, unknown>,
   };
 };

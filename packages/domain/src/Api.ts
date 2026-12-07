@@ -1207,20 +1207,19 @@ const liveReads = (
     (effect) =>
       Effect.flatMap(HttpServerRequest, (request) => {
         const live = liveRequestOf(request);
-        return effect.pipe(
-          Effect.withSpan(`Domain.read ${live?.tag ?? "unknown"}`, {
-            kind: "server",
-            ...(live?.traceId && live.spanId
-              ? {
-                  parent: Tracer.externalSpan({
-                    traceId: live.traceId,
-                    spanId: live.spanId,
-                    sampled: live.sampled ?? true,
-                  }),
-                }
-              : {}),
-          }),
-        );
+        return Effect.withSpan(effect, `Domain.read ${live?.tag ?? "unknown"}`, {
+          kind: "server",
+          captureStackTrace: false,
+          ...(live?.traceId && live.spanId
+            ? {
+                parent: Tracer.externalSpan({
+                  traceId: live.traceId,
+                  spanId: live.spanId,
+                  sampled: live.sampled ?? true,
+                }),
+              }
+            : {}),
+        });
       }),
   );
 };
