@@ -840,7 +840,7 @@ const observeProjection =
           });
         }),
       ),
-      Effect.withSpan(`Domain.projection ${name}`, {
+      Telemetry.withSpan(`Domain.projection ${name}`, {
         kind: "consumer",
         root: true,
         links,
@@ -1110,7 +1110,7 @@ const build = <A, E, R>(
       const validate = implementation.value.validate as Read.AnyValidate;
       validators.set(name, (request, state) =>
         validate(request, state).pipe(
-          Effect.withSpan(`Domain.validate ${name}`, {
+          Telemetry.withSpan(`Domain.validate ${name}`, {
             attributes: { "domain.read": name, "domain.mode": request.mode },
           }),
         ),
@@ -1162,7 +1162,7 @@ const build = <A, E, R>(
               events,
             } as never) as Effect.Effect<void>;
           }).pipe(
-            Effect.withSpan(`Domain.compaction ${compaction.compactionName}`, {
+            Telemetry.withSpan(`Domain.compaction ${compaction.compactionName}`, {
               attributes: {
                 "domain.aggregate": aggregate,
                 "domain.id": id,
@@ -1287,19 +1287,34 @@ const build = <A, E, R>(
       caughtUp.set(stream.streamName, caughtUpOf(stream));
     }
 
-    const implemented = new Map<string, Implemented.Site>();
-    for (const [kind, names] of [
-      ["Policy", definitions.policies.map((policy) => policy.policyName)],
-      ["Projection", definitions.projections.map((projection) => projection.projectionName)],
-      ["Saga", sagas.map((saga) => saga.sagaName)],
-    ] as const)
-      for (const name of names) {
-        const site = Implemented.find(implementations as Context.Context<never>, kind, name);
-        if (site !== undefined) implemented.set(Implemented.idOf(kind, name), site);
+    // Resolve implementation source sites lazily: only `Verify` / `Explore` read them.
+    let cachedImplemented: Map<string, Implemented.Site> | undefined;
+    const getImplemented = (): Implemented.Sites => {
+      if (cachedImplemented !== undefined) return cachedImplemented;
+      cachedImplemented = new Map<string, Implemented.Site>();
+      const ctx = implementations as Context.Context<never>;
+      for (let i = 0; i < definitions.policies.length; i++) {
+        const name = definitions.policies[i]!.policyName;
+        const site = Implemented.find(ctx, "Policy", name);
+        if (site !== undefined) cachedImplemented.set(Implemented.idOf("Policy", name), site);
       }
+      for (let i = 0; i < definitions.projections.length; i++) {
+        const name = definitions.projections[i]!.projectionName;
+        const site = Implemented.find(ctx, "Projection", name);
+        if (site !== undefined) cachedImplemented.set(Implemented.idOf("Projection", name), site);
+      }
+      for (let i = 0; i < sagas.length; i++) {
+        const name = sagas[i]!.sagaName;
+        const site = Implemented.find(ctx, "Saga", name);
+        if (site !== undefined) cachedImplemented.set(Implemented.idOf("Saga", name), site);
+      }
+      return cachedImplemented;
+    };
 
     const internals: Internals["Service"] = {
-      implemented,
+      get implemented() {
+        return getImplemented();
+      },
       kernel,
       aggregates: aggregateStores,
       views: viewStores,
@@ -1435,7 +1450,9 @@ const rewriteSettled = (
       concurrency: "unbounded",
       discard: true,
     });
-  }).pipe(Effect.withSpan("Domain.rewritten", { attributes: { "domain.stream": receipt.stream } }));
+  }).pipe(
+    Telemetry.withSpan("Domain.rewritten", { attributes: { "domain.stream": receipt.stream } }),
+  );
 
 /** Seals what waits to be sealed in an encoded command; dies when it can't. */
 type Settle = <A>(json: A) => Effect.Effect<A>;
@@ -1477,6 +1494,7 @@ const aggregateClient = (
     });
   const spanOptions = (target: unknown) => ({
     kind: "client" as const,
+    captureStackTrace: false,
     attributes: {
       "domain.aggregate": aggregate.aggregateName,
       "domain.id": Aggregate.targetId(target),
@@ -1527,7 +1545,7 @@ const aggregateClient = (
           );
           return result;
         }).pipe(
-          Effect.withSpan(
+          Telemetry.withSpan(
             `Domain.send ${aggregate.aggregateName}.${command._tag}`,
             spanOptions(target),
           ),
@@ -1559,14 +1577,14 @@ const aggregateClient = (
         );
         return { commandId: name, at: DateTime.makeUnsafe(at) };
       }).pipe(
-        Effect.withSpan(`Domain.schedule ${aggregate.aggregateName}.${command._tag}`, {
+        Telemetry.withSpan(`Domain.schedule ${aggregate.aggregateName}.${command._tag}`, {
           kind: "client",
           attributes: { "domain.aggregate": aggregate.aggregateName },
         }),
       ),
     unschedule: (target, commandId) =>
       store.unschedule(Aggregate.targetId(target), commandId).pipe(
-        Effect.withSpan(`Domain.unschedule ${aggregate.aggregateName}`, {
+        Telemetry.withSpan(`Domain.unschedule ${aggregate.aggregateName}`, {
           ...spanOptions(target),
           attributes: { ...spanOptions(target).attributes, "domain.command_id": commandId },
         }),
@@ -1622,7 +1640,7 @@ const aggregateClient = (
           commits: [{ stream: result.receipt.stream, version: result.receipt.version }],
         };
       }).pipe(
-        Effect.withSpan(`Domain.import ${aggregate.aggregateName}`, {
+        Telemetry.withSpan(`Domain.import ${aggregate.aggregateName}`, {
           ...spanOptions(target),
           attributes: {
             ...spanOptions(target).attributes,
@@ -1665,7 +1683,7 @@ const aggregateClient = (
         }
         return { stream: `${aggregate.aggregateName}/${id}`, rewriteId, changed: result.changed };
       }).pipe(
-        Effect.withSpan(
+        Telemetry.withSpan(
           `Domain.rewrite ${aggregate.aggregateName}.${rewrite._tag}`,
           spanOptions(target),
         ),
@@ -1694,7 +1712,7 @@ const aggregateClient = (
           compacted: result.compacted,
         };
       }).pipe(
-        Effect.withSpan(
+        Telemetry.withSpan(
           `Domain.compact ${aggregate.aggregateName}.${compaction.compactionName}`,
           spanOptions(target),
         ),
@@ -1736,7 +1754,7 @@ const decisionClient = (
         );
         return result;
       }).pipe(
-        Effect.withSpan(`Domain.send ${decision.decisionName}`, {
+        Telemetry.withSpan(`Domain.send ${decision.decisionName}`, {
           kind: "client",
           attributes: { "domain.decision": decision.decisionName },
         }),
@@ -2457,7 +2475,9 @@ const viewsApplied = (
         }),
         { concurrency: "unbounded", discard: true },
       );
-    }).pipe(Effect.withSpan("Domain.applied", { attributes: { "domain.stream": receipt.stream } }));
+    }).pipe(
+      Telemetry.withSpan("Domain.applied", { attributes: { "domain.stream": receipt.stream } }),
+    );
 };
 
 /**
