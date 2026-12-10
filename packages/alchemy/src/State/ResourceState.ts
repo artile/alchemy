@@ -1,5 +1,4 @@
 import type { NamespaceNode } from "../Namespace.ts";
-import type { Reference } from "../Output.ts";
 import type { ProviderMode } from "../ProviderMode.ts";
 import type { RemovalPolicy } from "../RemovalPolicy.ts";
 import type { ResourceBinding } from "../Resource.ts";
@@ -17,7 +16,9 @@ export type Props = Record<string, any>;
 export type Attr = Record<string, any>;
 
 export type ResourceStatus = ResourceState["status"];
-export type ReplacementResourceState = ReplacingResourceState | ReplacedResourceState;
+export type ReplacementResourceState =
+  | ReplacingResourceState
+  | ReplacedResourceState;
 export type ReplacementOldResourceState =
   | CreatingResourceState
   | CreatedResourceState
@@ -25,14 +26,6 @@ export type ReplacementOldResourceState =
   | UpdatedResourceState
   | DeletingResourceState
   | ReplacementResourceState;
-
-/** The {@link Reference}s of a resource, as its state row records them. */
-export interface ResourceReferences {
-  /** References in `props`, each `path` from the props object. */
-  readonly props: ReadonlyArray<Reference>;
-  /** References in binding data by binding `sid`, each `path` from that binding's `data`. */
-  readonly bindings: { readonly [sid: string]: ReadonlyArray<Reference> };
-}
 
 interface BaseResourceState {
   /**
@@ -61,20 +54,9 @@ interface BaseResourceState {
   /** Desired state (input props) of this Resource */
   props?: Props;
   /** The output attributes of this Resource (if it has been created) */
-  attr?: Attr | undefined;
-  /**
-   * Where the values in `props` and `bindings` came from other resources.
-   * `props` and `bindings` hold the values those resolved to at the last
-   * deploy; `drift` reads this to resolve them again after it recreates one
-   * of those resources. Rows written before state format 2 have none.
-   */
-  refs?: ResourceReferences;
+  attr?: Attr;
   /** The removal policy of the resource */
   removalPolicy?: RemovalPolicy["Service"];
-  /** Attr-less lookup could recover the predecessor migrated away from this FQN. */
-  adoptionBlocked?: "migrated-fqn";
-  /** Unresolved props were stripped from this attr-less checkpoint; they cannot identify it. */
-  propsIncomplete?: true;
   /**
    * The {@link ProviderMode} this resource was last reconciled with.
    *
@@ -86,12 +68,8 @@ interface BaseResourceState {
    *
    * `undefined` means either a mode-agnostic provider (single
    * implementation serves both dev and deploy) or a legacy row written
-   * before modes were persisted — both acted on the real cloud, so an
-   * unstamped row is assumed **live**, unless its attrs carry a local
-   * identity marker (`dev:`-prefixed ids) proving it was reconciled
-   * locally, in which case it is assumed **local** (see `stampedMode`).
-   * Same-mode runs see no churn; a run in the other mode replaces it like
-   * any stamped row.
+   * before modes were persisted — both are treated as "whatever the
+   * current run's mode is" (no replacement churn).
    */
   providerMode?: ProviderMode;
 }
@@ -123,8 +101,6 @@ export interface UpdatingReourceState extends BaseResourceState {
     bindings: any[];
     /** The old output properties that have been successfully applied. */
     attr: Attr;
-    /** The removal policy of the last successful deploy. */
-    removalPolicy?: RemovalPolicy["Service"];
     // TODO(sam): do I need to track the old downstream edges?
     // downstream: string[];
   };

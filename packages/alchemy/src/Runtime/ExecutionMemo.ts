@@ -7,7 +7,10 @@ import * as Scope from "effect/Scope";
  * fresh `Scope` per execution, so an entry lives exactly as long as its
  * execution and is garbage-collected with the scope object.
  */
-const caches = new WeakMap<Scope.Scope, Map<symbol, Effect.Effect<any, any, any>>>();
+const caches = new WeakMap<
+  Scope.Scope,
+  Map<symbol, Effect.Effect<any, any, any>>
+>();
 
 /**
  * Allocate a per-execution memo cell for `build`. The returned accessor runs
@@ -54,10 +57,8 @@ export const makeExecutionMemo = <A, E, R>(
         // set: a concurrent first access joins this memo (evaluating the
         // same cached effect) instead of building a second resource.
         memo = yield* Effect.cached(build.pipe(Scope.provide(scope)));
-        // oxlint-disable-next-line effecttsgo/any-unknown-in-error-context -- the memo cache holds Effects of every shape; callers keep their own types
         cache.set(symbol, memo);
       }
-      // oxlint-disable-next-line effecttsgo/any-unknown-in-error-context -- the memo cache holds Effects of every shape; callers keep their own types
       return yield* memo;
     }) as Effect.Effect<A, E, Exclude<R, Scope.Scope>>;
   });
